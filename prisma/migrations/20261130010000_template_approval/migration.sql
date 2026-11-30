@@ -1,0 +1,1 @@
+ALTER TABLE "Template" ADD COLUMN "approved" BOOLEAN NOT NULL DEFAULT false;

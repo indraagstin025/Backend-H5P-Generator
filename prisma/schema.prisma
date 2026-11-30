@@ -30,9 +30,24 @@ model User {
   updatedAt        DateTime        @updatedAt
   projects         Project[]
   exports          ExportHistory[]
+  templates        Template[]
 
   @@index([email])
   @@index([role])
+}
+
+model Template {
+  id        String   @id @default(uuid())
+  title     String
+  fileName  String
+  fileData  Bytes
+  coverData Bytes?
+  coverType String?
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  author    String
+  approved  Boolean  @default(false)
+  createdAt DateTime @default(now())
 }
 
 model Project {
