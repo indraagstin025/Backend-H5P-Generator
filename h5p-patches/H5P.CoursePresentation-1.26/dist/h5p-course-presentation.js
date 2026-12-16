@@ -23,6 +23,11 @@
     if(element.popupButtonInvisible===true){button.addClass('h5p-generator-transparent-trigger');}
     queueMicrotask(function(){
       if(element.popupButtonInvisible===true)button.parent().css({'--h5p-generator-trigger-width':element.width+'%','--h5p-generator-trigger-height':element.height+'%'});
+      if(element.action&&/^H5P\.AdvancedText\s/.test(element.action.library||'')){
+        button.parent().addClass('h5p-generator-text-hitbox').css({'--h5p-generator-trigger-width':element.width+'%','--h5p-generator-trigger-height':element.height+'%'}).on('click.generatorTextHitbox',function(event){
+          if(event.target===this){event.stopPropagation();button.trigger('click');}
+        });
+      }
       refresh(cp);
     });
     return button;
