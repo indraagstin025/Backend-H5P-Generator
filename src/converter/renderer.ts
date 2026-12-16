@@ -7,6 +7,7 @@ import { unzipSync } from "fflate";
 import sharp from "sharp";
 import { convertToPngZip, isOnlyOfficeConfigured } from "./onlyoffice.js";
 import { convertPdfToSlides } from "./pdfRenderer.js";
+import { preparePowerPointSource } from "./powerPointSource.js";
 import { createLogger } from "../utils/logger.js";
 
 const execFileAsync = promisify(execFile);
@@ -64,6 +65,64 @@ $targetWidth = __WIDTH__
 $pres = $null
 $hadOpen = $false
 $oldAlerts = 2
+$textLayouts = Get-Content -LiteralPath (Join-Path $outDir 'text-layout.json') -Raw | ConvertFrom-Json
+function Restore-TextLines($shapes, $layouts) {
+  foreach ($shape in $shapes) {
+    if ($shape.Type -eq 6) { Restore-TextLines $shape.GroupItems $layouts; continue }
+    $layout = $layouts | Where-Object { $_.shape -eq $shape.Id } | Select-Object -First 1
+    if (-not $layout -or $shape.HasTextFrame -ne -1) { continue }
+    $frame = $shape.TextFrame
+    if ($frame.TextRange.Lines().Count -ge $layout.lines) { continue }
+    $left = $frame.MarginLeft
+    $right = $frame.MarginRight
+    $available = $shape.Width - $left - $right
+    $low = 0.0
+    $high = $available / 4
+    for ($step = 0; $step -lt 14; $step++) {
+      $inset = ($low + $high) / 2
+      $frame.MarginLeft = $left + $inset
+      $frame.MarginRight = $right + $inset
+      if ($frame.TextRange.Lines().Count -lt $layout.lines) { $low = $inset } else { $high = $inset }
+    }
+    $frame.MarginLeft = $left + $high
+    $frame.MarginRight = $right + $high
+    if ($frame.TextRange.Lines().Count -ne $layout.lines) {
+      $frame.MarginLeft = $left
+      $frame.MarginRight = $right
+    }
+  }
+}
+$fonts = @()
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class RenderFonts {
+  [DllImport("gdi32.dll", CharSet=CharSet.Unicode)] public static extern int AddFontResourceEx(string file, uint flags, IntPtr reserved);
+  [DllImport("gdi32.dll", CharSet=CharSet.Unicode)] public static extern bool RemoveFontResourceEx(string file, uint flags, IntPtr reserved);
+}
+'@
+$archive = [IO.Compression.ZipFile]::OpenRead($src)
+try {
+  foreach ($entry in $archive.Entries) {
+    if ($entry.FullName -notlike 'ppt/fonts/*.fntdata') { continue }
+    $stream = $entry.Open()
+    $memory = [IO.MemoryStream]::new()
+    try { $stream.CopyTo($memory); $bytes = $memory.ToArray() }
+    finally { $stream.Dispose(); $memory.Dispose() }
+    if ($bytes.Length -lt 82) { continue }
+    $size = [BitConverter]::ToUInt32($bytes, 4)
+    $flags = [BitConverter]::ToUInt32($bytes, 12)
+    if ($size -eq 0 -or $size -gt ($bytes.Length - 82) -or ($flags -band 4)) { continue }
+    $start = $bytes.Length - $size
+    $signature = [BitConverter]::ToString($bytes, $start, 4)
+    if ($signature -notin @('00-01-00-00', '4F-54-54-4F', '74-74-63-66')) { continue }
+    $font = Join-Path $outDir ($entry.Name + '.ttf')
+    [IO.File]::WriteAllBytes($font, $bytes[$start..($bytes.Length - 1)])
+    if ([RenderFonts]::AddFontResourceEx($font, 0, [IntPtr]::Zero) -gt 0) { $fonts += $font }
+  }
+} finally { $archive.Dispose() }
+try {
 $app = New-Object -ComObject PowerPoint.Application
 try {
   $hadOpen = $app.Presentations.Count -gt 0
@@ -78,21 +137,25 @@ try {
     $i = 0
     foreach ($slide in $pres.Slides) {
       $i++
+      Restore-TextLines $slide.Shapes ($textLayouts | Where-Object { $_.slide -eq $i })
       $dest = Join-Path $outDir ('slide-{0}.png' -f $i)
       $slide.Export($dest, 'PNG', $targetWidth, $targetHeight)
     }
     Write-Output ('EXPORTED:' + $i)
   } finally {
-    if ($pres -ne $null) { $pres.Close() }
+    if ($pres -ne $null) { $pres.Saved = -1; $pres.Close() }
   }
   if (-not $hadOpen) { $app.Quit() }
 } catch {
   try { if ($pres -ne $null) { $pres.Close() } } catch { }
   try { if (-not $hadOpen) { $app.Quit() } } catch { }
-  Write-Output ('PP-ERROR:' + $_.Exception.Message)
+  Write-Output ('PP-ERROR:' + $_.Exception.Message + ' ' + $_.ScriptStackTrace)
   exit 1
 } finally {
   try { if ($hadOpen) { $app.DisplayAlerts = $oldAlerts } } catch { }
+}
+} finally {
+  foreach ($font in $fonts) { [void][RenderFonts]::RemoveFontResourceEx($font, 0, [IntPtr]::Zero) }
 }
 `;
 
@@ -163,13 +226,16 @@ export async function renderWithPowerPoint(
 ): Promise<string[]> {
   if (!isPowerPointAvailable()) throw new Error("PowerPoint tidak ketemu di komputer ini.");
   const pngDir = await fs.mkdtemp(path.join(os.tmpdir(), "pp-png-"));
+  let renderSource = sourcePath;
   try {
+    renderSource = await preparePowerPointSource(sourcePath, pngDir);
     let stdout: string;
     try {
-      stdout = await runPs(fillPs(RENDER_PS, sourcePath, pngDir), PP_TIMEOUT_MS);
+      stdout = await runPs(fillPs(RENDER_PS, renderSource, pngDir), PP_TIMEOUT_MS);
     } catch (err) {
+      log.warn("PowerPoint export failed", (err as Error & { stdout?: string }).stdout ?? (err as Error).message);
       // Timeout / crash: sapu proses yatim milik kita, jangan sentuh instance user.
-      await runPs(fillPs(CLEANUP_PS, sourcePath, pngDir), 30_000).catch(() => undefined);
+      await runPs(fillPs(CLEANUP_PS, renderSource, pngDir), 30_000).catch(() => undefined);
       if ((err as NodeJS.ErrnoException)?.code === "ETIMEDOUT" || /timed out/i.test((err as Error)?.message ?? "")) {
         throw new Error("PowerPoint kelamaan me-render (batas 3 menit), coba kecilkan file.");
       }
